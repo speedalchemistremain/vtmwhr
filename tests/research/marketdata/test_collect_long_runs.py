@@ -1,0 +1,196 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+"""Long unattended runs: --until, the one-collector-per-machine lock and daily log files.
+No database, network or websocket: the collector and market client are patched."""
+import logging
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from research.cli import build_arg_parser, main
+from research.marketdata.collect_cli import (
+    LOCK_ENV, DailyFileHandler, InstanceLock, default_lock_path, run_collect,
+)
+
+NOW = datetime(2026, 11, 26, 10, 0, 0, tzinfo=timezone.utc)
+
+pytestmark = pytest.mark.usefixtures("isolated", "db_url")
+
+
+@pytest.fixture
+def frozen_now(monkeypatch):
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW if tz is None else NOW.astimezone(tz)
+
+    monkeypatch.setattr("research.marketdata.collect_cli.datetime", FrozenDatetime)
+    return NOW
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.strftime("%Y-%m-%dT%H:%M")
+
+
+def test_until_sets_duration_and_logs_the_utc_end(frozen_now, patched, caplog):
+    caplog.set_level(logging.INFO)
+    main(["collect", "--coins", "BTC", "--until", _stamp(frozen_now + timedelta(hours=2))])
+    (_, kwargs) = patched.call_args
+    assert kwargs["duration_s"] == pytest.approx(7200, abs=1)
+    assert "until 2026-11-26 12:00 UTC" in caplog.text
+
+
+def test_hours_run_does_not_log_an_until_line(frozen_now, patched, caplog):
+    caplog.set_level(logging.INFO)
+    main(["collect", "--coins", "BTC", "--hours", "2"])
+    assert "collecting until" not in caplog.text
+
+
+@pytest.mark.parametrize("delta, word", [(timedelta(hours=-1), "past"), (timedelta(days=32), "31 days")])
+def test_until_past_or_too_far_is_refused(frozen_now, patched, delta, word):
+    with pytest.raises(SystemExit) as exc:
+        main(["collect", "--coins", "BTC", "--until", _stamp(frozen_now + delta)])
+    assert exc.value.code not in (0, None)
+    assert word in str(exc.value.code)
+    patched.assert_not_called()
+
+
+@pytest.mark.parametrize("extra", [
+    ["--hours", "1", "--until", "2099-01-01T00:00"],   # both
+    [],                                                # neither
+])
+def test_hours_and_until_are_mutually_exclusive_and_one_is_required(patched, extra):
+    with pytest.raises(SystemExit) as exc:
+        main(["collect", "--coins", "BTC", *extra])
+    assert exc.value.code == 2
+    patched.assert_not_called()
+
+
+def test_default_lock_path_is_machine_wide_not_per_folder(monkeypatch, tmp_path):
+    monkeypatch.delenv(LOCK_ENV, raising=False)
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "pd"))
+    path = default_lock_path()
+    assert path == tmp_path / "pd" / "hl-collector" / "collect.lock"
+    monkeypatch.chdir(tmp_path / "..")
+    assert default_lock_path() == path   # the same file whichever folder a collector starts in
+
+
+def test_lock_env_variable_overrides_the_default(monkeypatch, tmp_path):
+    monkeypatch.setenv(LOCK_ENV, str(tmp_path / "x" / "my.lock"))
+    assert default_lock_path() == tmp_path / "x" / "my.lock"
+
+
+def test_second_collector_on_the_same_machine_refuses(tmp_path, patched):
+    lock = InstanceLock(default_lock_path())
+    assert lock.acquire()
+    try:
+        with pytest.raises(SystemExit) as exc:
+            main(["collect", "--coins", "BTC", "--hours", "1"])
+        assert "already running" in str(exc.value.code)
+        patched.assert_not_called()
+    finally:
+        lock.release()
+    main(["collect", "--coins", "BTC", "--hours", "1"])
+    patched.assert_called_once()
+
+
+def test_run_collect_takes_an_explicit_lock_path(tmp_path, patched, capsys):
+    args = build_arg_parser().parse_args(["collect", "--coins", "BTC", "--hours", "1"])
+    lock = InstanceLock(tmp_path / "explicit.lock")
+    assert lock.acquire()
+    try:
+        with pytest.raises(SystemExit) as exc:
+            run_collect(args, lock_path=tmp_path / "explicit.lock")
+        assert "already running" in str(exc.value.code)
+        run_collect(args, lock_path=tmp_path / "another.lock")   # default lock untouched
+        assert "run_id=5" in capsys.readouterr().out
+    finally:
+        lock.release()
+
+
+def test_an_unopenable_lock_file_means_already_running_not_a_crash(tmp_path, patched):
+    """Another user's collector created the lock file and this user may not open it: the OS refuses
+    the open() itself (PermissionError), which must give the same clean refusal."""
+    blocked = tmp_path / "blocked.lock"
+    blocked.mkdir()   # opening a directory as a file fails with an OSError on every platform
+    args = build_arg_parser().parse_args(["collect", "--coins", "BTC", "--hours", "1"])
+    with pytest.raises(SystemExit) as exc:
+        run_collect(args, lock_path=blocked)
+    assert "already running" in str(exc.value.code)
+    patched.assert_not_called()
+
+
+def _deny_append_open(monkeypatch, target):
+    """Make open(target, 'a+') raise PermissionError (other paths and modes behave normally)."""
+    import builtins
+    real_open = builtins.open
+
+    def fake_open(file, mode="r", *a, **kw):
+        if str(file) == str(target) and mode == "a+":
+            raise PermissionError(13, "Permission denied")
+        return real_open(file, mode, *a, **kw)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+
+
+def test_lock_falls_back_to_read_only_when_append_open_is_denied(tmp_path, monkeypatch):
+    """An elevated admin process created the lock file first: the collector may only read it, but
+    can still lock it, and a second locker is still refused."""
+    path = tmp_path / "hl-collector" / "collect.lock"
+    path.parent.mkdir()
+    path.write_text("")
+    _deny_append_open(monkeypatch, path)
+    first, second = InstanceLock(path), InstanceLock(path)
+    assert first.acquire() is True
+    try:
+        assert second.acquire() is False
+    finally:
+        first.release()
+    assert second.acquire() is True      # released: lockable again
+    second.release()
+    assert first.acquire() is True
+    first.release()
+
+
+def test_permission_error_on_a_missing_file_is_still_a_refusal(tmp_path, monkeypatch):
+    path = tmp_path / "missing.lock"
+    _deny_append_open(monkeypatch, path)
+    assert InstanceLock(path).acquire() is False
+
+
+def test_lock_is_released_when_the_holding_process_dies(tmp_path):
+    path = tmp_path / "locks" / "collect.lock"
+    code = ("import os, sys\n"
+            "from pathlib import Path\n"
+            "from research.marketdata.collect_cli import InstanceLock\n"
+            "assert InstanceLock(Path(sys.argv[1])).acquire()\n"
+            "os._exit(0)\n")
+    repo_root = Path(__file__).resolve().parents[3]
+    subprocess.run([sys.executable, "-c", code, str(path)], check=True, cwd=repo_root, timeout=60)
+    again = InstanceLock(path)
+    assert again.acquire() is True
+    again.release()
+
+
+def test_daily_log_files_switch_at_utc_midnight_and_keep_30(tmp_path):
+    day = ["2026-11-12"]
+    handler = DailyFileHandler(tmp_path / "collect_X.log", keep_days=2, today=lambda: day[0])
+    logger = logging.getLogger("test_daily_log_files")
+    logger.propagate = False
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        for d in ("2026-11-12", "2026-11-13", "2026-11-14", "2026-11-15"):
+            day[0] = d
+            logger.info("line of %s", d)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+    names = sorted(p.name for p in tmp_path.iterdir())
+    assert names == ["collect_X.2026-11-14.log", "collect_X.2026-11-15.log", "collect_X.log"]
+    assert (tmp_path / "collect_X.log").read_text().strip() == "line of 2026-11-12"
+    for d in ("2026-11-14", "2026-11-15"):
+        assert (tmp_path / f"collect_X.{d}.log").read_text().strip() == f"line of {d}"

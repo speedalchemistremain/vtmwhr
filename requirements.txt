@@ -1,0 +1,13 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+requests>=2.31
+python-dotenv>=1.0
+pandas>=2.2
+numpy>=1.26
+matplotlib>=3.8
+SQLAlchemy>=2.0,<2.1   # 2.1 makes postgresql:// mean psycopg v3; we ship psycopg2 (issue #9)
+psycopg2-binary>=2.9
+alembic>=1.13
+websocket-client>=1.8
+
+tzdata>=2024.1
+pyarrow>=17   # Parquet export (research.cli export)

@@ -1,0 +1,211 @@
+"""`research.cli backup` / `restore`: copy the whole database to a file (an external drive) and into another
+machine's PostgreSQL + TimescaleDB.
+
+A dump is `pg_dump --format=custom` (one consistent snapshot: safe while a collector is writing, read-only for the
+source). Both tools run as child processes; the password reaches them only through PGPASSWORD in the child's
+environment, never on a command line or in a message, and they never prompt (`--no-password`, stdin closed)."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from sqlalchemy import text
+from sqlalchemy.engine import URL, make_url
+from sqlalchemy.pool import NullPool
+
+from research import db
+
+DEFAULT_OUT_DIR = Path("backups")
+FREE_SPACE_FACTOR = 1.5     # a dump is smaller than the database, but never start one that might not fit
+TOOL_TIMEOUT_S = 12 * 3600  # a dump or restore of a few hundred GB; a hung tool must still end
+LIST_TIMEOUT_S = 600        # reading a dump's table of contents back
+
+
+@dataclass(frozen=True)
+class BackupResult:
+    path: Path
+    size_bytes: int
+    seconds: float
+    pg_dump_major: int | None   # the version of the tool that wrote it: the other machine needs at least this
+
+
+def _major_reported_by(tool: str) -> int | None:
+    """The major version a tool says it is (`pg_dump (PostgreSQL) 17.6`); None if it will not say."""
+    try:
+        done = subprocess.run([tool, "--version"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = re.search(r"\) (\d+)", done.stdout)
+    return int(found.group(1)) if found else None
+
+
+def find_pg_tool(name: str, server_major: int) -> Path:
+    """``pg_dump`` / ``pg_restore`` of the server's major version, else of the lowest newer one. Never a newer one
+    when the server's is installed: a dump from a newer pg_dump may not restore on the PostgreSQL 17 of another
+    machine, and an older tool refuses the server. Looks on PATH (asking the tool its version) and in
+    ``<ProgramFiles>/PostgreSQL/<major>/bin``."""
+    candidates: dict[int, Path] = {}
+    root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "PostgreSQL"
+    for folder in sorted(root.glob("[0-9]*"), key=lambda d: d.name):
+        if folder.name.isdigit() and (found := shutil.which(name, path=str(folder / "bin"))):
+            candidates[int(folder.name)] = Path(found)
+    on_path = shutil.which(name)
+    path_major = _major_reported_by(on_path) if on_path else None
+    if path_major is not None:
+        candidates[path_major] = Path(on_path)   # PATH is the user's own choice: it wins a tie
+    usable = [major for major in candidates if major >= server_major]
+    if usable:
+        return candidates[min(usable)]
+    raise SystemExit(f"{name} for PostgreSQL {server_major} or newer not found: searched PATH "
+                     f"({f'found major {path_major}' if path_major is not None else 'not found'}) and "
+                     f"{root}{os.sep}<major>{os.sep}bin (majors with {name}: {sorted(candidates) or 'none'}). "
+                     f"Install the PostgreSQL {server_major} command line tools or put their folder on PATH.")
+
+
+def _server_major_and_size(url: str) -> tuple[int, int]:
+    """(server major version, size in bytes of the database ``url`` names): one read-only query."""
+    engine = db.make_engine(url, connect_args=db.DB_CONNECT_ARGS, poolclass=NullPool)
+    try:
+        with engine.connect() as conn:
+            version, size = conn.execute(text(
+                "SELECT current_setting('server_version_num')::int, pg_database_size(current_database())")).one()
+    finally:
+        engine.dispose()
+    return version // 10_000, size
+
+
+def _connection_args(parsed: URL) -> list[str]:
+    flags = (("--host", parsed.host), ("--port", parsed.port), ("--username", parsed.username))
+    return [part for flag, value in flags if value for part in (flag, str(value))] + ["--no-password"]
+
+
+def _run_tool(argv: list, parsed: URL, timeout_s: int) -> str:
+    """Run one PostgreSQL tool and return its stdout; SystemExit with its own error text if it fails or hangs."""
+    tool = Path(argv[0]).stem
+    env = {**os.environ, "PGCONNECT_TIMEOUT": "10"}
+    if parsed.password:
+        env["PGPASSWORD"] = parsed.password
+    try:
+        done = subprocess.run([str(a) for a in argv], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"{tool} did not finish within {timeout_s // 60} minutes and was stopped") from None
+    if done.returncode:
+        raise SystemExit(f"{tool} failed (exit code {done.returncode}): {done.stderr.strip()[-2000:]}")
+    return done.stdout
+
+
+def backup_database(url: str, out_dir: Path, *, now_utc: datetime) -> BackupResult:
+    """Dump the database in ``url`` to ``out_dir/<db>_<YYYY-MM-DDTHHMM>Z.dump``. The file appears under its final
+    name only after `pg_restore --list` has read it back; a failure leaves nothing behind."""
+    parsed = make_url(url)
+    major, size = _server_major_and_size(url)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(out_dir).free
+    if free < FREE_SPACE_FACTOR * size:
+        raise SystemExit(f"not enough free space on the drive of {out_dir}: {free / 1024 ** 3:.1f} GB free, the "
+                         f"database is {size / 1024 ** 3:.1f} GB and a backup needs "
+                         f"{FREE_SPACE_FACTOR:g}x that to be safe")
+    pg_dump, pg_restore = find_pg_tool("pg_dump", major), find_pg_tool("pg_restore", major)
+    final = out_dir / f"{parsed.database}_{now_utc.astimezone(timezone.utc):%Y-%m-%dT%H%M}Z.dump"
+    if final.exists():
+        raise SystemExit(f"{final} already exists (backups are named by the minute); not overwriting it")
+    partial = final.with_name(final.name + ".partial")
+    started = time.monotonic()
+    try:
+        _run_tool([pg_dump, "--format=custom", "--no-owner", "--file", partial, *_connection_args(parsed),
+                   "--dbname", parsed.database], parsed, TOOL_TIMEOUT_S)
+        contents = _run_tool([pg_restore, "--list", partial, "--no-password"], parsed, LIST_TIMEOUT_S)
+        os.replace(partial, final)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    written_by = re.search(r"Dumped by pg_dump version: (\d+)", contents)
+    return BackupResult(final, final.stat().st_size, time.monotonic() - started,
+                        int(written_by.group(1)) if written_by else None)
+
+
+def restore_database(dump: Path, url: str, *, replace: str | None = None) -> None:
+    """Restore ``dump`` into the existing database ``url`` names, with TimescaleDB's pre/post-restore procedure.
+    Refuses a deny-listed database and one that already has the market-data schema (a ``runs`` table), unless
+    ``replace`` names the target database: then, and only if no other connection is using it, everything in its
+    public schema is dropped first. Nothing is dropped without ``replace``."""
+    parsed = make_url(url)
+    name = parsed.database
+    if not name:
+        raise SystemExit("refusing to restore: the database URL names no database")
+    db.refuse_denied_database(name, "restore into")
+    if replace is not None and replace != name:
+        raise SystemExit(f"--replace must name the database it wipes, which is {name!r} (from "
+                         f"{db.MARKET_DB_ENV}), got {replace!r}")
+    if not dump.is_file():
+        raise SystemExit(f"no such file: {dump}")
+    major, _ = _server_major_and_size(url)   # also proves the target database exists and is reachable
+    pg_restore = find_pg_tool("pg_restore", major)
+    engine = db.make_engine(url, connect_args=db.DB_CONNECT_ARGS, poolclass=NullPool)   # fresh session per step
+    try:
+        with engine.begin() as conn:
+            has_schema = conn.execute(text("SELECT to_regclass('public.runs') IS NOT NULL")).scalar()
+            if has_schema and replace is None:
+                raise SystemExit(f"database {name!r} already has the market-data schema (a runs table); restoring "
+                                 f"would mix two databases. To wipe it first: --replace {name}")
+            # client backends only: TimescaleDB's own background workers are always connected to its database
+            others = conn.execute(text("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                                       "AND pid <> pg_backend_pid() AND backend_type = 'client backend'")).scalar()
+            if replace is not None and others:
+                raise SystemExit(f"{others} other connections to {name}; stop the collector and anything else "
+                                 "using it first")
+        if replace is not None and has_schema:
+            with engine.begin() as conn:
+                conn.execute(text("DROP EXTENSION IF EXISTS timescaledb CASCADE"))
+                conn.execute(text("DROP SCHEMA public CASCADE"))
+                conn.execute(text("CREATE SCHEMA public"))
+        with engine.begin() as conn:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS timescaledb"))
+            conn.execute(text("SELECT timescaledb_pre_restore()"))
+        try:
+            _run_tool([pg_restore, "--no-owner", *_connection_args(parsed), "--dbname", name, dump], parsed,
+                      TOOL_TIMEOUT_S)
+        finally:
+            with engine.begin() as conn:
+                conn.execute(text("SELECT timescaledb_post_restore()"))
+    finally:
+        engine.dispose()
+
+
+def add_backup_parser(subparsers) -> None:
+    p = subparsers.add_parser("backup", help="copy the whole database (MARKET_DATA_DATABASE_URL) to one dump file "
+                                             "for another machine; read-only for the database")
+    p.add_argument("--out", type=Path, default=DEFAULT_OUT_DIR, metavar="DIR",
+                   help=f"folder for the dump, e.g. an external drive (default {DEFAULT_OUT_DIR}/)")
+    p.set_defaults(func=run_backup)
+
+
+def run_backup(args) -> None:
+    result = backup_database(db.database_url(), args.out, now_utc=datetime.now(timezone.utc))
+    needs = f"  made by pg_dump {result.pg_dump_major}: restore needs PostgreSQL {result.pg_dump_major} or newer" \
+        if result.pg_dump_major else ""
+    print(f"wrote {result.path}  {result.size_bytes / 1024 ** 2:,.1f} MB  in {result.seconds:,.0f} s{needs}")
+
+
+def add_restore_parser(subparsers) -> None:
+    p = subparsers.add_parser("restore", help="restore a backup file into the existing, empty database in "
+                                              "MARKET_DATA_DATABASE_URL (createdb it first)")
+    p.add_argument("--from", dest="dump", type=Path, required=True, metavar="FILE", help="the .dump file")
+    p.add_argument("--replace", metavar="DATABASE",
+                   help="wipe the target database first when it already has the market-data schema; give its name "
+                        "(as in MARKET_DATA_DATABASE_URL) to confirm. Refused while anything else is connected to it")
+    p.set_defaults(func=run_restore)
+
+
+def run_restore(args) -> None:
+    restore_database(args.dump, db.database_url(), replace=args.replace)
+    print(f"restored {args.dump}")

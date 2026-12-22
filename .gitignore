@@ -1,0 +1,21 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+logs/
+.venv/
+venv/
+data/trades/
+screen_output/
+
+# research.cli export output
+export/
+
+# scripts/plot_funding_price.py output
+data/plots/
+
+# research.cli backup default output
+backups/
+
+# research.cli arb-backtest output
+arb_output/
